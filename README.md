@@ -21,7 +21,6 @@ awesome-insane_automation_scripts/
     ├── deploy_prod.sh           # shortcut for deploy.sh prod
     ├── common.sh                # shared shell helpers (sourced)
     ├── tf_modules.sh            # shared Terraform module templates (sourced)
-    ├── test_script.py
     ├── workflow_diagram.mermaid / workflow_diagram.png
     └── generating_diagrams
         ├── architecture.py
@@ -56,9 +55,6 @@ awesome-insane_automation_scripts/
 
 2. **terraform_deploy.log**  
    Log file written by `create_project.py` in the folder you run it from. It is not kept in git.
-
-3. **test_script.py**  
-   Just testing the state machine code here to copy it to `create_project.py`.
 
 ### Diagram Generation
 
