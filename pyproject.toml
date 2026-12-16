@@ -1,0 +1,11 @@
+[project]
+name = "awesome-insane-automation-scripts"
+version = "0.1.0"
+description = "Scripts that create, generate and deploy an AWS Landing Zone Terraform project"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[dependency-groups]
+# Only needed for generating_diagrams/architecture.py (also needs Graphviz installed).
+diagrams = ["diagrams>=0.24"]
