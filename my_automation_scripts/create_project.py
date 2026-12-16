@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
-import os
-import subprocess
+"""Menu-driven state machine for setting up, generating, deploying and
+destroying the AWS Landing Zone Terraform environments.
+
+Paths can be changed with environment variables:
+  WORK_DIR    where projects live (default: ~/workindir)
+  STATE_FILE  where progress is saved (default: WORK_DIR/.terraform_deploy_state.env)
+"""
 import logging
+import os
+import re
+import subprocess
 from enum import Enum, auto
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ENVIRONMENTS = ("pre-prod", "prod")
 
 class State(Enum):
     SETUP = auto()
@@ -20,14 +32,16 @@ class State(Enum):
 
 class ProjectManager:
     def __init__(self):
-        self.automation_script_dir = "/home/zonzo/my_automation_scripts"
-        self.work_dir = "/home/zonzo/workindir"
-        self.state_file = "/tmp/terraform_deploy_state.env"
+        self.automation_script_dir = SCRIPT_DIR
+        self.work_dir = os.path.abspath(os.path.expanduser(
+            os.environ.get("WORK_DIR", "~/workindir")))
+        self.state_file = os.environ.get(
+            "STATE_FILE", os.path.join(self.work_dir, ".terraform_deploy_state.env"))
         self.current_state = State.SETUP
         self.selected_env = "none"
         self.project_dir = ""
         self.setup_logging()
-        
+
     def setup_logging(self):
         logging.basicConfig(
             filename='terraform_deploy.log',
@@ -44,21 +58,33 @@ class ProjectManager:
                         state_str = line.strip().split('=')[1]
                         self.current_state = State.from_string(state_str)
                     elif line.startswith("SELECTED_ENV="):
-                        self.selected_env = line.strip().split('=')[1]
+                        self.selected_env = line.strip().split('=', 1)[1]
+                    elif line.startswith("PROJECT_DIR="):
+                        self.project_dir = line.strip().split('=', 1)[1]
+            if self.selected_env not in ENVIRONMENTS:
+                self.selected_env = "none"
+            # A saved project that is gone or broken means starting over.
+            if not (self.project_dir and self.verify_project_structure()):
+                self.project_dir = ""
+                self.current_state = State.SETUP
+            elif self.current_state in (State.DEPLOY, State.DESTROY) and self.selected_env == "none":
+                self.current_state = State.GENERATE
         else:
             self.save_state(State.SETUP, "none")
 
     def save_state(self, state, env):
         self.current_state = state
         self.selected_env = env
+        os.makedirs(os.path.dirname(self.state_file) or ".", exist_ok=True)
         with open(self.state_file, 'w') as f:
             f.write(f"DEPLOY_STATE={state.name}\n")
             f.write(f"SELECTED_ENV={env}\n")
+            f.write(f"PROJECT_DIR={self.project_dir}\n")
 
     def verify_project_structure(self):
         if not self.project_dir:
             return False
-            
+
         required_dirs = [
             "environments/pre-prod",
             "environments/prod",
@@ -66,7 +92,7 @@ class ProjectManager:
             "modules/compute",
             "modules/logging"
         ]
-        
+
         for dir_path in required_dirs:
             if not os.path.exists(os.path.join(self.project_dir, dir_path)):
                 logging.warning(f"Missing directory: {dir_path}")
@@ -74,51 +100,68 @@ class ProjectManager:
         return True
 
     def setup_project(self):
-        dir_name = input("Enter project directory name (e.g. yourprojectname): ").strip()
-        if not dir_name:
-            print("Project name cannot be empty")
-            return False
-            
-        self.project_dir = os.path.join(self.work_dir, dir_name)
-        
-        if os.path.exists(self.project_dir):
-            if self.verify_project_structure():
-                logging.info(f"Using existing project at {self.project_dir}")
-                return True
-            else:
-                logging.warning("Project exists but structure is invalid")
+        repo_url = input("Enter Git repository URL to clone (leave empty to create a new directory): ").strip()
+        if repo_url:
+            if repo_url.startswith("-"):
+                print("Invalid repository URL")
                 return False
-        
-        logging.info(f"Creating new project at {self.project_dir}")
-        try:
-            result = subprocess.run(
-                [os.path.join(self.automation_script_dir, "set_terraform_env.sh")],
-                cwd=self.work_dir,
-                check=True
-            )
-            return result.returncode == 0
-        except subprocess.CalledProcessError as e:
-            logging.error(f"Failed to setup project: {e}")
+            dir_name = os.path.basename(repo_url.rstrip("/"))
+            if dir_name.endswith(".git"):
+                dir_name = dir_name[:-4]
+            script_args = ["-r", repo_url]
+        else:
+            dir_name = input("Enter project directory name (e.g. yourprojectname): ").strip()
+            script_args = ["-n", dir_name]
+
+        if not PROJECT_NAME_RE.match(dir_name):
+            print("Project name must be one folder name: letters, digits, '.', '-' or '_'")
             return False
 
+        project_dir = os.path.join(self.work_dir, dir_name)
+
+        if os.path.exists(project_dir):
+            self.project_dir = project_dir
+            if self.verify_project_structure():
+                logging.info(f"Using existing project at {project_dir}")
+                print(f"Using existing project at {project_dir}")
+                return True
+            if repo_url:
+                logging.warning("Project exists but structure is invalid")
+                print(f"{project_dir} exists but is not a generated project.")
+                self.project_dir = ""
+                return False
+            # An existing folder by that name gets the template added below.
+
+        logging.info(f"Creating new project at {project_dir}")
+        try:
+            subprocess.run(
+                [os.path.join(self.automation_script_dir, "set_terraform_env.sh"), *script_args],
+                check=True,
+                env={**os.environ, "WORK_DIR": self.work_dir},
+            )
+        except (subprocess.CalledProcessError, OSError) as e:
+            logging.error(f"Failed to setup project: {e}")
+            self.project_dir = ""
+            return False
+        self.project_dir = project_dir
+        return self.verify_project_structure()
+
     def generate_environment(self, env):
-        if env not in ["pre-prod", "prod"]:
+        if env not in ENVIRONMENTS:
             logging.error(f"Invalid environment: {env}")
             return False
-            
+
         logging.info(f"Generating {env} environment")
         script_path = os.path.join(self.automation_script_dir, f"generate_{env}_templates.sh")
-        
+
         if not os.path.exists(script_path):
             logging.error(f"Generator script not found: {script_path}")
             return False
-            
+
         try:
-            result = subprocess.run([script_path], check=True, cwd=self.project_dir)
-            if not self.format_terraform():
-                return False
-            return result.returncode == 0
-        except subprocess.CalledProcessError as e:
+            subprocess.run([script_path, self.project_dir], check=True)
+            return self.format_terraform()
+        except (subprocess.CalledProcessError, OSError) as e:
             logging.error(f"Failed to generate {env}: {e}")
             return False
 
@@ -139,39 +182,39 @@ class ProjectManager:
             return False
 
     def deploy_environment(self, env):
-        if env not in ["pre-prod", "prod"]:
+        if env not in ENVIRONMENTS:
             logging.error(f"Invalid environment: {env}")
             return False
-            
+
         env_dir = os.path.join(self.project_dir, "environments", env)
         if not os.path.exists(env_dir):
             logging.error(f"Environment directory not found: {env_dir}")
             return False
-            
+
         logging.info(f"Deploying to {env} environment")
-        
+
         try:
             # Initialize
             subprocess.run(
-                ["terraform", "init", "-backend-config=backend.conf"],
+                ["terraform", "init", "-input=false", "-backend-config=backend.conf"],
                 cwd=env_dir,
                 check=True
             )
-            
+
             # Validate
             subprocess.run(
                 ["terraform", "validate"],
                 cwd=env_dir,
                 check=True
             )
-            
+
             # Plan
             subprocess.run(
-                ["terraform", "plan", "-out=tfplan"],
+                ["terraform", "plan", "-input=false", "-out=tfplan"],
                 cwd=env_dir,
                 check=True
             )
-            
+
             # Apply
             confirm = input(f"Apply changes to {env}? (y/n) ").strip().lower()
             if confirm == 'y':
@@ -182,31 +225,31 @@ class ProjectManager:
                 )
                 return True
             return False
-            
-        except subprocess.CalledProcessError as e:
+
+        except (subprocess.CalledProcessError, OSError) as e:
             logging.error(f"Deployment failed: {e}")
             return False
 
     def destroy_environment(self, env):
-        if env not in ["pre-prod", "prod"]:
+        if env not in ENVIRONMENTS:
             logging.error(f"Invalid environment: {env}")
             return False
-            
+
         env_dir = os.path.join(self.project_dir, "environments", env)
         if not os.path.exists(env_dir):
             logging.error(f"Environment directory not found: {env_dir}")
             return False
-            
+
         logging.info(f"Destroying {env} environment")
-        
+
         try:
             # Plan destruction
             subprocess.run(
-                ["terraform", "plan", "-destroy", "-out=destroy_plan"],
+                ["terraform", "plan", "-input=false", "-destroy", "-out=destroy_plan"],
                 cwd=env_dir,
                 check=True
             )
-            
+
             # Apply destruction
             confirm = input(f"Destroy ALL resources in {env}? (y/n) ").strip().lower()
             if confirm == 'y':
@@ -217,8 +260,8 @@ class ProjectManager:
                 )
                 return True
             return False
-            
-        except subprocess.CalledProcessError as e:
+
+        except (subprocess.CalledProcessError, OSError) as e:
             logging.error(f"Destruction failed: {e}")
             return False
 
@@ -227,63 +270,61 @@ class ProjectManager:
         print(" AWS Landing Zone Deployment Manager ")
         print("====================================")
         print(f" Current State: {self.current_state.name}")
+        print(f" Project: {self.project_dir or 'none'}")
         print(f" Environment: {self.selected_env}")
         print("------------------------------------")
-        
+
         if self.current_state == State.SETUP:
-            print("1) Setup Project Structure")
-            print("2) Generate Pre-Prod Environment")
-            print("3) Generate Prod Environment")
+            print("1) Set Up or Choose a Project")
         elif self.current_state == State.GENERATE:
-            print("1) Go to Deploy Menu")
-            print("2) Generate Different Environment")
+            print("1) Generate Pre-Prod Environment")
+            print("2) Generate Prod Environment")
+            print("3) Choose a Different Project")
         elif self.current_state == State.DEPLOY:
             print(f"1) Apply {self.selected_env} Environment")
             print("2) Go to Destroy Menu")
-            print("3) Go Back to Setup Menu")
+            print("3) Generate a Different Environment")
         elif self.current_state == State.DESTROY:
             print(f"1) Destroy {self.selected_env} Environment")
-            print("2) Go Back to Setup Menu")
-            print("3) Go Back to Deploy Menu")
-        
+            print("2) Go Back to Deploy Menu")
+            print("3) Generate a Different Environment")
+
         print("\n0) Exit")
         print("====================================")
-        
-        try:
-            choice = input("Select option: ").strip()
-            if not choice.isdigit():
-                raise ValueError
-            choice = int(choice)
-            self.handle_choice(choice)
-        except ValueError:
+
+        choice = input("Select option: ").strip()
+        if not choice.isdigit():
             print("Invalid input. Please enter a number.")
-            self.show_menu()
+            return True
+        return self.handle_choice(int(choice))
 
     def handle_choice(self, choice):
+        """Act on one menu choice. Returns False when the user exits."""
         if choice == 0:
-            exit(0)
-            
+            return False
+
         if self.current_state == State.SETUP:
             if choice == 1:
                 if self.setup_project():
                     self.save_state(State.GENERATE, "none")
-            elif choice == 2:
-                if self.generate_environment("pre-prod"):
-                    self.save_state(State.DEPLOY, "pre-prod")
-            elif choice == 3:
-                if self.generate_environment("prod"):
-                    self.save_state(State.DEPLOY, "prod")
+                else:
+                    print("Project setup failed. Check terraform_deploy.log.")
             else:
                 print("Invalid option")
-                
+
         elif self.current_state == State.GENERATE:
-            if choice == 1:
-                self.save_state(State.DEPLOY, self.selected_env)
-            elif choice == 2:
+            if choice in (1, 2):
+                env = ENVIRONMENTS[choice - 1]
+                if self.generate_environment(env):
+                    self.save_state(State.DEPLOY, env)
+                else:
+                    print(f"Generating {env} failed. Check terraform_deploy.log.")
+            elif choice == 3:
+                self.project_dir = ""
                 self.save_state(State.SETUP, "none")
             else:
                 print("Invalid option")
-                
+
         elif self.current_state == State.DEPLOY:
             if choice == 1:
                 if self.deploy_environment(self.selected_env):
@@ -291,30 +332,31 @@ class ProjectManager:
             elif choice == 2:
                 self.save_state(State.DESTROY, self.selected_env)
             elif choice == 3:
-                self.save_state(State.SETUP, "none")
+                self.save_state(State.GENERATE, "none")
             else:
                 print("Invalid option")
-                
+
         elif self.current_state == State.DESTROY:
             if choice == 1:
                 if self.destroy_environment(self.selected_env):
-                    self.save_state(State.SETUP, "none")
+                    self.save_state(State.GENERATE, "none")
             elif choice == 2:
-                self.save_state(State.SETUP, "none")
-            elif choice == 3:
                 self.save_state(State.DEPLOY, self.selected_env)
+            elif choice == 3:
+                self.save_state(State.GENERATE, "none")
             else:
                 print("Invalid option")
-                
-        self.show_menu()
+
+        return True
 
     def run(self):
         self.load_state()
-        if not self.project_dir or not os.path.exists(self.project_dir):
-            if not self.setup_project():
-                print("Failed to setup project. Check logs.")
-                exit(1)
-        self.show_menu()
+        try:
+            while self.show_menu():
+                pass
+        except (KeyboardInterrupt, EOFError):
+            print()
+        logging.info("Exiting Project Manager")
 
 if __name__ == "__main__":
     print("Run 'tail -f terraform_deploy.log' in another terminal to monitor logs")
